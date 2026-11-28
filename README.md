@@ -30,7 +30,7 @@ for the wallpaper and the rest of Home Assistant's UI.
 | Camera | `custom:homeview-camera-card` | Full-bleed live feed, LIVE badge, latest detection in a glass chip. |
 | Media | `custom:homeview-media-card` | Now playing, tinted from the artwork, layout A (2×1) or B (2×2). Swipe for volume. |
 | Energy | `custom:homeview-energy-card` | Live power from the Energy dashboard in three styles. Tap for the energy pop-up. |
-| Boiler | `custom:homeview-boiler-card` | Mode and flow temperature. Tap for the flow diagram, zones, gas and history. |
+| Boiler | `custom:homeview-boiler-card` | Whether it's running, gas used today and by day. Tap for the flow diagram, zones, gas and history. |
 | Comfort | `custom:homeview-comfort-card` | Temperature and humidity comfort as a gauge or two scales, filled or glass. |
 | Progress | `custom:homeview-progress-card` | Fill, ring or dots for appliances, batteries, timers and calendar events. |
 | Vacuum | `custom:homeview-vacuum-card` | Robot vacuum state, controls, suction and clean-by-area. |
@@ -348,6 +348,7 @@ outdoor_entity: sensor.outdoor_temperature
 heating_energy_entity: sensor.boiler_heating_energy     # a gas meter, or a counter like PrEnergyCountHc1
 hot_water_energy_entity: sensor.boiler_hot_water_energy  # …PrEnergyCountHwc1
 gas_scale: 0.001     # optional: kWh per unit; empty = from the unit, unitless counters read as Wh
+gas_days: 14         # days of gas use along the bottom of the card (0 hides the graph)
 zones:
   - name: Radiators
     climate_entity: climate.radiators
@@ -357,6 +358,26 @@ zones:
 Mode logic follows [Boiler Cards](https://github.com/fwhitten/ha-boiler-cards):
 hot water if `dhw_active_entity` is on (or inferred), else heating if any zone
 calls, else pump overrun, else idle.
+
+With gas entities, the card's big number is the gas used today (kWh), with
+how it compares to yesterday at the same time underneath, and the card ends in
+a graph of gas used each day over the last `gas_days` days, today brightest.
+Flow, return and ΔT temperatures show on tall and large tiles. Without gas
+entities, the flow temperature is the big number, as before.
+
+A filled pill with a live flame shows while the boiler is running (its
+`flame_entity` is on; without one, while it's heating or making hot water).
+Otherwise the mode is plain text with a dot: Off, or Heating when a zone calls
+but the flame is off. 1×1 tiles have no room for the pill, so the icon shows
+it instead: an orange flickering flame, a blue drop for hot water, grey when
+off.
+
+Days with nothing recorded show as empty stubs. Home Assistant keeps history
+for 10 days by default, so a counter without long-term statistics only fills
+the last 10. A Utility Meter helper on each counter (or `state_class:
+total_increasing` set under `homeassistant: customize:`) gets long-term
+statistics, which HA keeps for good; the card uses them automatically, from
+the day the helper was made.
 
 With gas entities, the pop-up shows gas today and a **Gas** graph: heating
 and hot water stacked, by the hour over 24 hours or by the day over 7 days.
@@ -379,8 +400,8 @@ history_hours: 3
 Comfort ranges default to 20–24 °C and 40–60 %; set `temp_min`, `temp_max`,
 `humidity_min`, `humidity_max` to change them.
 
-Tap opens the comfort pop-up: temperature and humidity over 6, 12, 24 or 48
-hours against their comfortable bands, the thermostat's target, and when it
+Tap opens the comfort pop-up: temperature and humidity on one chart (humidity's
+scale on the right) over 6, 12, 24 or 48 hours against their comfortable bands, the thermostat's target, and when it
 was heating (from the thermostat's `hvac_action`). The thermostat is the
 area's climate entity, or set `climate_entity`.
 

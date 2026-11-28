@@ -56,35 +56,82 @@ export const gasBuckets = async (
   id: string | undefined,
   buckets: Array<{ start: Date; end: Date }>,
   cfg: BoilerEntities,
+  /** gaps: NaN for buckets not (fully) recorded. fine: 5-minute statistics, for totals up to now. */
+  opts: { gaps?: boolean; fine?: boolean } = {},
 ): Promise<number[]> => {
   const st = id ? hass.states[id] : undefined;
   if (!id || !st || !buckets.length) return buckets.map(() => 0);
   const scale = gasScale(st, cfg);
   const from = buckets[0].start;
   const to = buckets[buckets.length - 1].end;
+  const at = (t: number) => buckets.findIndex((b) => t >= b.start.getTime() && t < b.end.getTime());
+  // With gaps, buckets that start before the first data are NaN (not, or only partly, recorded), not 0.
+  const blank = (first: number | undefined) => buckets.map((b) => (opts.gaps && (first === undefined || b.start.getTime() < first) ? NaN : 0));
   if (['total', 'total_increasing'].includes(st.attributes.state_class)) {
-    const res = await fetchStatistics(hass, [id], from, new Date(Math.min(Date.now(), to.getTime())), 'hour', ['change']);
-    const out = buckets.map(() => 0);
-    for (const r of res[id] ?? []) {
-      const t = typeof r.start === 'number' ? r.start : Date.parse(String(r.start));
-      const i = buckets.findIndex((b) => t >= b.start.getTime() && t < b.end.getTime());
-      if (i >= 0) out[i] += (r.change ?? 0) * scale;
+    const daily = buckets.every((b) => b.end.getTime() - b.start.getTime() >= 86_400_000 - 3_600_000);
+    const res = await fetchStatistics(hass, [id], from, new Date(Math.min(Date.now(), to.getTime())), daily ? 'day' : opts.fine ? '5minute' : 'hour', ['change']);
+    const rows = (res[id] ?? []).map((r) => [typeof r.start === 'number' ? r.start : Date.parse(String(r.start)), r.change ?? 0] as const);
+    const out = blank(rows[0]?.[0]);
+    for (const [t, change] of rows) {
+      const i = at(t);
+      if (i >= 0 && !Number.isNaN(out[i])) out[i] += change * scale;
     }
     return out;
   }
   const hours = Math.ceil((Date.now() - from.getTime()) / 3_600_000) + 1;
   const hist = await fetchHistory(hass, [id], hours, { ttlMs: 2 * 60_000 });
   const pts = samples(hist[id]);
-  const out = buckets.map(() => 0);
+  // History starts with the state at the window's start, so a first point at
+  // the very start means the counter was recorded from then on.
+  const out = blank(pts[0]?.[0]);
   let prev: number | undefined;
   for (const [t, v] of pts) {
     if (prev !== undefined && v > prev) {
-      const i = buckets.findIndex((b) => t >= b.start.getTime() && t < b.end.getTime());
-      if (i >= 0) out[i] += (v - prev) * scale;
+      const i = at(t);
+      if (i >= 0 && !Number.isNaN(out[i])) out[i] += (v - prev) * scale;
     }
     prev = v;
   }
   return out;
+};
+
+/** Gas used by day (kWh), heating and hot water together, oldest first; NaN where nothing was recorded. */
+export const gasDays = async (hass: HomeAssistant, cfg: BoilerEntities, days: number, now = new Date()): Promise<number[]> => {
+  const day = (n: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
+  const buckets = Array.from({ length: days }, (_, i) => ({
+    start: day(i - days + 1),
+    end: day(i - days + 2),
+  }));
+  const ids = [cfg.heating_energy_entity, cfg.hot_water_energy_entity].filter((id): id is string => !!id && !!hass.states[id]);
+  const meters = await Promise.all(ids.map((id) => gasBuckets(hass, id, buckets, cfg, { gaps: true })));
+  // A day counts if any meter recorded it.
+  return buckets.map((_, i) => {
+    const known = meters.map((m) => m[i]).filter((v) => !Number.isNaN(v));
+    return known.length ? known.reduce((n, v) => n + v, 0) : NaN;
+  });
+};
+
+/**
+ * Gas used between two times (kWh), heating and hot water together, from
+ * 5-minute statistics so it's current to within minutes. With gaps, a span
+ * the meters didn't fully record gives undefined.
+ */
+export const gasBetween = async (hass: HomeAssistant, cfg: BoilerEntities, start: Date, end: Date, gaps = false): Promise<number | undefined> => {
+  const ids = [cfg.heating_energy_entity, cfg.hot_water_energy_entity].filter((id): id is string => !!id && !!hass.states[id]);
+  if (!ids.length) return undefined;
+  const vals = await Promise.all(ids.map((id) => gasBuckets(hass, id, [{ start, end }], cfg, { gaps, fine: true })));
+  const known = vals.map((v) => v[0]).filter((v) => !Number.isNaN(v));
+  return known.length ? known.reduce((n, v) => n + v, 0) : undefined;
+};
+
+/**
+ * Whether the boiler is firing: its flame entity when there is one,
+ * otherwise a zone calling for heat or hot water being made.
+ */
+export const boilerRunning = (hass: HomeAssistant, cfg: BoilerEntities): boolean => {
+  if (cfg.flame_entity && hass.states[cfg.flame_entity]) return on(hass.states[cfg.flame_entity]);
+  const mode = boilerMode(hass, cfg);
+  return mode === 'heating' || mode === 'hot_water';
 };
 
 export type BoilerMode = 'heating' | 'hot_water' | 'overrun' | 'idle';
@@ -123,10 +170,34 @@ export const boilerMode = (hass: HomeAssistant, cfg: BoilerEntities): BoilerMode
 };
 
 export const MODE_STYLE: Record<BoilerMode, { label: string; color: string; ink: string; icon: string; text: string }> = {
-  heating: { label: 'Heating', color: '#FF8A3D', ink: '#fff', icon: 'mdi:fire', text: 'var(--_heat-ink)' },
-  hot_water: { label: 'Hot water', color: '#5AC8FA', ink: '#03283a', icon: 'mdi:water', text: 'var(--_dhw-ink)' },
-  overrun: { label: 'Pump overrun', color: '#B497F5', ink: '#1c0f3a', icon: 'mdi:fan', text: 'var(--_ink2)' },
-  idle: { label: 'Idle', color: 'var(--_glass-hi)', ink: 'var(--_ink2)', icon: 'mdi:fire-off', text: 'var(--_ink2)' },
+  heating: {
+    label: 'Heating',
+    color: '#FF8A3D',
+    ink: '#fff',
+    icon: 'mdi:fire',
+    text: 'var(--_heat-ink)',
+  },
+  hot_water: {
+    label: 'Hot water',
+    color: '#5AC8FA',
+    ink: '#03283a',
+    icon: 'mdi:water',
+    text: 'var(--_dhw-ink)',
+  },
+  overrun: {
+    label: 'Pump overrun',
+    color: '#B497F5',
+    ink: '#1c0f3a',
+    icon: 'mdi:fan',
+    text: 'var(--_ink2)',
+  },
+  idle: {
+    label: 'Idle',
+    color: 'var(--_glass-hi)',
+    ink: 'var(--_ink2)',
+    icon: 'mdi:fire-off',
+    text: 'var(--_ink2)',
+  },
 };
 
 /** Every entity a boiler config refers to, for selective re-rendering. */
@@ -163,9 +234,18 @@ export const BOILER_ENTITY_SCHEMA = [
     name: '',
     title: 'Boiler sensors',
     schema: [
-      { name: 'flow_temp_entity', selector: { entity: { domain: ['sensor', 'number'] } } },
-      { name: 'flow_target_entity', selector: { entity: { domain: ['sensor', 'number'] } } },
-      { name: 'return_temp_entity', selector: { entity: { domain: ['sensor', 'number'] } } },
+      {
+        name: 'flow_temp_entity',
+        selector: { entity: { domain: ['sensor', 'number'] } },
+      },
+      {
+        name: 'flow_target_entity',
+        selector: { entity: { domain: ['sensor', 'number'] } },
+      },
+      {
+        name: 'return_temp_entity',
+        selector: { entity: { domain: ['sensor', 'number'] } },
+      },
       { name: 'flame_entity', selector: { entity: {} } },
       { name: 'pump_entity', selector: { entity: {} } },
     ],
@@ -175,8 +255,14 @@ export const BOILER_ENTITY_SCHEMA = [
     name: '',
     title: 'Hot water',
     schema: [
-      { name: 'dhw_temp_entity', selector: { entity: { domain: ['sensor', 'number', 'water_heater'] } } },
-      { name: 'dhw_target_entity', selector: { entity: { domain: ['sensor', 'number', 'water_heater'] } } },
+      {
+        name: 'dhw_temp_entity',
+        selector: { entity: { domain: ['sensor', 'number', 'water_heater'] } },
+      },
+      {
+        name: 'dhw_target_entity',
+        selector: { entity: { domain: ['sensor', 'number', 'water_heater'] } },
+      },
       { name: 'dhw_active_entity', selector: { entity: {} } },
       { name: 'infer_hot_water', default: true, selector: { boolean: {} } },
     ],
@@ -189,9 +275,19 @@ export const BOILER_ENTITY_SCHEMA = [
         label_field: 'name',
         fields: {
           name: { label: 'Name', selector: { text: {} } },
-          climate_entity: { label: 'Thermostat', required: true, selector: { entity: { domain: 'climate' } } },
-          heat_call_entity: { label: 'Heat call (optional)', selector: { entity: {} } },
-          humidity_entity: { label: 'Humidity (optional)', selector: { entity: { domain: 'sensor' } } },
+          climate_entity: {
+            label: 'Thermostat',
+            required: true,
+            selector: { entity: { domain: 'climate' } },
+          },
+          heat_call_entity: {
+            label: 'Heat call (optional)',
+            selector: { entity: {} },
+          },
+          humidity_entity: {
+            label: 'Humidity (optional)',
+            selector: { entity: { domain: 'sensor' } },
+          },
           icon: { label: 'Icon', selector: { icon: {} } },
         },
       },
@@ -202,11 +298,33 @@ export const BOILER_ENTITY_SCHEMA = [
     name: '',
     title: 'Temperatures and gas (pop-up)',
     schema: [
-      { name: 'outdoor_entity', selector: { entity: { domain: ['sensor', 'weather'] } } },
-      { name: 'indoor_entity', selector: { entity: { domain: ['sensor', 'climate'] } } },
-      { name: 'heating_energy_entity', selector: { entity: { domain: 'sensor' } } },
-      { name: 'hot_water_energy_entity', selector: { entity: { domain: 'sensor' } } },
-      { name: 'gas_scale', selector: { number: { min: 0, step: 'any', mode: 'box', unit_of_measurement: 'kWh per unit' } } },
+      {
+        name: 'outdoor_entity',
+        selector: { entity: { domain: ['sensor', 'weather'] } },
+      },
+      {
+        name: 'indoor_entity',
+        selector: { entity: { domain: ['sensor', 'climate'] } },
+      },
+      {
+        name: 'heating_energy_entity',
+        selector: { entity: { domain: 'sensor' } },
+      },
+      {
+        name: 'hot_water_energy_entity',
+        selector: { entity: { domain: 'sensor' } },
+      },
+      {
+        name: 'gas_scale',
+        selector: {
+          number: {
+            min: 0,
+            step: 'any',
+            mode: 'box',
+            unit_of_measurement: 'kWh per unit',
+          },
+        },
+      },
     ],
   },
 ];

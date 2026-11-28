@@ -3,6 +3,20 @@
 Each release's section here is published as its release notes, which Home
 Assistant shows in the update dialog (Settings → Updates).
 
+## 0.4.15
+
+### Added
+- **Boiler card:** the big number is gas used today (kWh), with how it compares to yesterday at the same time underneath.
+- **Boiler card:** a graph of gas used each day over the last 14 days along the bottom, in amber, today brightest (`gas_days` sets the days; 0 hides it).
+- **Boiler card:** shows at a glance whether the boiler is running: a filled pill with a live flame while it fires, a plain "Off" when not. On 1×1 tiles the icon does this instead: an orange flickering flame while heating, a blue drop for hot water, grey when off.
+
+### Changed
+- **Boiler card:** flow, return and ΔT temperatures show on tall and large tiles only.
+- **Comfort pop-up:** temperature and humidity share one larger chart, with the humidity scale on the right.
+
+### Fixed
+- **Boiler card:** a flame that's on with no zone or hot water signal now reads Running, rather than Idle.
+
 ## 0.4.14
 
 ### Changed

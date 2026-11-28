@@ -216,10 +216,12 @@
         for (const id of msg.entity_ids) {
           const water = id.includes('hwc');
           let v = water ? 2190000 : 10379000, rows = [];
-          for (let t = start; t < now; t += 10 * 60e3) {
+          // The recorder keeps 10 days by default, so older days come back empty.
+          for (let t = Math.max(start, now - 10 * 86400e3); t < now; t += 10 * 60e3) {
             const h = new Date(t).getHours();
+            const cold = 1 + 0.45 * Math.sin(t / 86400e3 / 1.7);
             const on = water ? (h === 7 || h === 19) : (h >= 6 && h < 9) || (h >= 16 && h < 22);
-            if (on) v += water ? 1600 : 700 + Math.round(Math.random() * 300);
+            if (on) v += water ? 1600 : Math.round((700 + Math.random() * 300) * cold);
             rows.push({ s: String(v), lu: t / 1000 });
           }
           out[id] = rows;

@@ -25,8 +25,7 @@ export class HomeViewComfortPopup extends PopupContent {
   @state() private hist: Record<string, CompressedState[]> = {};
   @state() private loading = false;
   private loadedFor?: string;
-  private tempSize = new SizeController(this, '.tchart');
-  private humSize = new SizeController(this, '.hchart');
+  private plotSize = new SizeController(this, '.cchart');
   private heatSize = new SizeController(this, '.heat');
 
   private get c(): ComfortCardConfig {
@@ -127,39 +126,57 @@ export class HomeViewComfortPopup extends PopupContent {
     return pts;
   }
 
-  /** A line chart with the comfort band, optional heating stretches behind and an optional stepped target. */
-  private chart(cls: string, size: SizeController, data: Array<[number, number]>, band: [number, number], color: string, unit: string, opts: { heat?: Span[]; target?: Array<[number, number]> } = {}) {
-    const { width: W, height: H } = size;
+  /** A scale that fits the readings and the comfort band, with a little room above and below. */
+  private scale(values: number[], band: [number, number]): [number, number] {
+    const all = [...values, band[0], band[1]];
+    const pad = Math.max(1, (Math.max(...all) - Math.min(...all)) * 0.12);
+    return [Math.floor(Math.min(...all) - pad), Math.ceil(Math.max(...all) + pad)];
+  }
+
+  /**
+   * Temperature and humidity on one chart: temperature against the left axis,
+   * with its comfort band, the stepped target and heating stretches behind;
+   * humidity against the right axis.
+   */
+  private chart(heat: Span[]) {
+    const { width: W, height: H } = this.plotSize;
     const end = Date.now();
     const start = end - this.hours * 3_600_000;
-    const visible = data.filter(([t]) => t >= start).map(([, v]) => v);
-    const tvals = (opts.target ?? []).filter(([t]) => t >= start).map(([, v]) => v);
-    const all = [...visible, ...tvals, band[0], band[1]];
-    const pad = Math.max(1, (Math.max(...all) - Math.min(...all)) * 0.12);
-    const lo = Math.floor(Math.min(...all) - pad);
-    const hi = Math.ceil(Math.max(...all) + pad);
-    const y = (v: number) => H - 4 - ((v - lo) / (hi - lo || 1)) * (H - 8);
-    const ticks = [hi, (hi + lo) / 2, lo];
+    const [tr, hr] = this.ranges;
+    const temps = this.temps;
+    const hums = this.humidity;
+    const target = this.targets;
+    const inWindow = (d: Array<[number, number]>) => d.filter(([t]) => t >= start).map(([, v]) => v);
+    const [tlo, thi] = this.scale([...inWindow(temps), ...inWindow(target)], [tr.min, tr.max]);
+    const [hlo, hhi] = this.scale(inWindow(hums), [hr.min, hr.max]);
+    const ty = (v: number) => H - 4 - ((v - tlo) / (thi - tlo || 1)) * (H - 8);
+    const hy = (v: number) => H - 4 - ((v - hlo) / (hhi - hlo || 1)) * (H - 8);
+    const ticks = (lo: number, hi: number) => [hi, (hi + lo) / 2, lo];
     let body: unknown = nothing;
-    if (W && H && data.length) {
-      const line = monotonePath(this.points(data, W, H, lo, hi, start, end));
+    if (W && H && (temps.length || hums.length)) {
       // A target is a set point: draw it as steps, not a slope.
-      const tp = this.points(opts.target ?? [], W, H, lo, hi, start, end);
+      const tp = this.points(target, W, H, tlo, thi, start, end);
       const steps: Point[] = [];
       tp.forEach((p, i) => {
         if (i > 0) steps.push([p[0], tp[i - 1][1]]);
         steps.push(p);
       });
+      const hp = this.points(hums, W, H, hlo, hhi, start, end);
+      const tl = this.points(temps, W, H, tlo, thi, start, end);
       body = svg`<svg viewBox="0 0 ${W} ${H}" aria-hidden="true">
-        <rect x="0" y=${y(band[1])} width=${W} height=${Math.max(0, y(band[0]) - y(band[1]))} fill="var(--hv-comfort-pleasant, #7BE0A0)" fill-opacity=".1"></rect>
-        ${(opts.heat ?? []).map((s) => svg`<rect x=${this.x(s.from, W, start, end)} y="0" width=${Math.max(1.5, this.x(s.to, W, start, end) - this.x(s.from, W, start, end))} height=${H} fill=${HEAT} fill-opacity=".14"></rect>`)}
+        <rect x="0" y=${ty(tr.max)} width=${W} height=${Math.max(0, ty(tr.min) - ty(tr.max))} fill="var(--hv-comfort-pleasant, #7BE0A0)" fill-opacity=".1"></rect>
+        ${heat.map((s) => svg`<rect x=${this.x(s.from, W, start, end)} y="0" width=${Math.max(1.5, this.x(s.to, W, start, end) - this.x(s.from, W, start, end))} height=${H} fill=${HEAT} fill-opacity=".14"></rect>`)}
+        ${[hr.min, hr.max].map((v) => svg`<line x1="0" x2=${W} y1=${hy(v)} y2=${hy(v)} stroke=${HUMID} stroke-opacity=".45" stroke-width="1.5" stroke-dasharray="2 5"></line>`)}
         ${steps.length > 1 ? svg`<path d=${linePath(steps)} fill="none" stroke="var(--_ink2)" stroke-width="2" stroke-dasharray="6 6"></path>` : nothing}
-        <path d=${line} fill="none" stroke=${color} stroke-width="3" stroke-linejoin="round" stroke-linecap="round"></path>
+        ${hp.length ? svg`<path d=${monotonePath(hp)} fill="none" stroke=${HUMID} stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"></path>` : nothing}
+        ${tl.length ? svg`<path d=${monotonePath(tl)} fill="none" stroke=${HEAT} stroke-width="3" stroke-linejoin="round" stroke-linecap="round"></path>` : nothing}
       </svg>`;
     }
+    const empty = !temps.length && !hums.length && !this.loading;
     return html`<div class="chartrow">
-      <div class="yaxis">${ticks.map((v) => html`<span>${Math.round(v)}${unit}</span>`)}</div>
-      <div class="plot ${cls}">${body}${!data.length && !this.loading ? html`<div class="empty sub">No history</div>` : nothing}</div>
+      <div class="yaxis" style="color:var(--_heat-ink)">${ticks(tlo, thi).map((v) => html`<span>${Math.round(v)}°</span>`)}</div>
+      <div class="plot cchart">${body}${empty ? html`<div class="empty sub">No history</div>` : nothing}</div>
+      <div class="yaxis right" style="color:var(--_dhw-ink)">${hums.length ? ticks(hlo, hhi).map((v) => html`<span>${Math.round(v)}%</span>`) : nothing}</div>
     </div>`;
   }
 
@@ -210,29 +227,25 @@ export class HomeViewComfortPopup extends PopupContent {
 
       <div class="panel graphs">
         <div class="ghead">
-          <h3 class="sec">Temperature</h3>
+          <h3 class="sec">Temperature and humidity</h3>
           <div class="legend">
-            <span><i style="background:${HEAT}"></i>Actual</span>
+            <span><i style="background:${HEAT}"></i>Temperature</span>
             ${climate ? html`<span><i class="dash"></i>Target</span>` : nothing}
+            <span><i style="background:${HUMID}"></i>Humidity</span>
             <span><i class="band"></i>Comfortable ${tr.min}–${tr.max}°</span>
+            <span><i class="hband"></i>${hr.min}–${hr.max}%</span>
           </div>
         </div>
-        ${this.chart('tchart', this.tempSize, this.temps, [tr.min, tr.max], HEAT, '°', { heat, target: this.targets })}
+        ${this.chart(heat)}
 
         ${climate
           ? html`<div class="ghead">
                 <h3 class="sec">Heating</h3>
                 <div class="legend"><span>${heatedMs > 0 ? `On for ${duration(heatedMs)} in the last ${this.hours} h` : `Off for the last ${this.hours} h`}</span></div>
               </div>
-              <div class="chartrow"><div></div>${this.heatStrip(heat)}</div>`
+              <div class="chartrow"><div></div>${this.heatStrip(heat)}<div></div></div>`
           : nothing}
-
-        <div class="ghead">
-          <h3 class="sec">Humidity</h3>
-          <div class="legend"><span><i class="band"></i>Comfortable ${hr.min}–${hr.max}%</span></div>
-        </div>
-        ${this.chart('hchart', this.humSize, this.humidity, [hr.min, hr.max], HUMID, '%')}
-        <div class="chartrow"><div></div><div class="xaxis">${axis.map((a) => html`<span>${a}</span>`)}<span>Now</span></div></div>
+        <div class="chartrow"><div></div><div class="xaxis">${axis.map((a) => html`<span>${a}</span>`)}<span>Now</span></div><div></div></div>
       </div>
     `;
   }
@@ -319,6 +332,12 @@ export class HomeViewComfortPopup extends PopupContent {
       .legend i.dash {
         background: repeating-linear-gradient(90deg, var(--_ink2) 0 5px, transparent 5px 9px);
       }
+      .legend i.hband {
+        height: 0;
+        border-top: 2px dotted #5ac8fa;
+        border-radius: 0;
+        opacity: 0.8;
+      }
       .legend i.band {
         height: 12px;
         border-radius: 3px;
@@ -327,7 +346,7 @@ export class HomeViewComfortPopup extends PopupContent {
       }
       .chartrow {
         display: grid;
-        grid-template-columns: 44px minmax(0, 1fr);
+        grid-template-columns: 44px minmax(0, 1fr) 44px;
         gap: 8px;
       }
       .yaxis {
@@ -339,12 +358,12 @@ export class HomeViewComfortPopup extends PopupContent {
         color: var(--_ink2);
         text-align: right;
       }
+      .yaxis.right {
+        text-align: left;
+      }
       .plot {
         position: relative;
-        height: 170px;
-      }
-      .hchart {
-        height: 120px;
+        height: 250px;
       }
       .plot svg {
         position: absolute;
@@ -390,6 +409,10 @@ export class HomeViewComfortPopup extends PopupContent {
         }
         .big {
           font-size: 34px;
+        }
+        .chartrow {
+          grid-template-columns: 36px minmax(0, 1fr) 36px;
+          gap: 6px;
         }
         .spans {
           width: 100%;
